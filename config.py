@@ -8,7 +8,7 @@ load_dotenv()
 
 # ---------Bot prefix-----------
 PREFIX = "."
-VERSION = "4.2c"
+VERSION = "4.3"
 
 # ---------Statuses-----------
 

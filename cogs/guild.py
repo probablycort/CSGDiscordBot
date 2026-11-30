@@ -59,6 +59,19 @@ class Guild(commands.Cog):
                 pass
             conn.commit()
 
+            cursor.execute("SELECT guild_id, prefixless_enabled FROM server_settings")
+            rows = cursor.fetchall()
+
+        # Shared with bot.py through the bot object (a class attribute wouldn't be: see bot.py).
+        # Reloading this cog simply refreshes it from the database.
+        settings = getattr(self.bot, "prefixless_settings", None)
+        if settings is None:
+            settings = self.bot.prefixless_settings = {}
+        settings.clear()
+        settings.update(
+            {guild_id: (True if enabled is None else bool(enabled)) for guild_id, enabled in rows}
+        )
+
     @staticmethod
     def get_timezone(
         guild_id: Optional[int], db_path: str = "bot_settings.db"
@@ -84,7 +97,8 @@ class Guild(commands.Cog):
     def is_prefixless_enabled(
         guild_id: Optional[int], db_path: str = "bot_settings.db"
     ) -> bool:
-        """Static helper to check if prefixless commands are enabled for a server."""
+        """Reads the setting straight from the database. The bot itself uses the in-memory
+        bot.prefixless_settings instead, so it doesn't query the database on every message."""
         if not guild_id:
             return True
         with sqlite3.connect(db_path) as conn:
@@ -175,6 +189,7 @@ class Guild(commands.Cog):
         name="prefixless",
         description="Enable or disable prefixless trigger commands - ADMIN / BOT OWNER ONLY",
     )
+    @commands.guild_only()
     @app_commands.describe(
         status="Choose whether to enable or disable prefixless commands"
     )
@@ -182,27 +197,19 @@ class Guild(commands.Cog):
         self, ctx: commands.Context, status: Optional[bool] = None
     ):
         """Enables or disables prefixless message trigger responses in this server."""
-        if ctx.guild:
-            is_owner = await self.bot.is_owner(ctx.author)
-            is_guild_admin = (
-                ctx.author.id == ctx.guild.owner_id
-                or ctx.author.guild_permissions.administrator
+        is_owner = await self.bot.is_owner(ctx.author)
+        is_guild_admin = (
+            ctx.author.id == ctx.guild.owner_id
+            or ctx.author.guild_permissions.administrator
+        )
+        if not is_owner and not is_guild_admin:
+            return await ctx.reply(
+                "❌ You must be a server administrator or the bot owner to use this command.",
+                mention_author=False,
             )
-            if not is_owner and not is_guild_admin:
-                return await ctx.reply(
-                    "❌ You must be a server administrator or the bot owner to use this command.",
-                    mention_author=False,
-                )
-        else:
-            is_owner = await self.bot.is_owner(ctx.author)
-            if not is_owner:
-                return await ctx.reply(
-                    "❌ This command can only be used in a server by an administrator.",
-                    mention_author=False,
-                )
 
         guild_id = ctx.guild.id
-        current_status = self.is_prefixless_enabled(guild_id, self.db_path)
+        current_status = self.bot.prefixless_settings.get(guild_id, True)
         new_status = status if status is not None else not current_status
 
         with sqlite3.connect(self.db_path) as conn:
@@ -217,13 +224,16 @@ class Guild(commands.Cog):
             )
             conn.commit()
 
+        self.bot.prefixless_settings[guild_id] = bool(new_status)
+
         state_str = "**enabled**" if new_status else "**disabled**"
         await ctx.reply(
             f"✅ Prefixless trigger commands have been {state_str} for this server.",
             mention_author=False,
         )
 
-    @commands.has_permissions(manage_emojis=True)
+    @commands.has_permissions(kick_members=True)
+    @commands.guild_only()
     @commands.command()
     async def dm(self, ctx: commands.Context, user: discord.User, *, content: str):
         try:
@@ -248,6 +258,7 @@ class Guild(commands.Cog):
         name="setlogchannel",
         description="Set the moderation log channel for this server",
     )
+    @commands.guild_only()
     @app_commands.describe(channel="The text channel to send moderation logs to")
     async def setlogchannel(
         self, ctx: commands.Context, channel: discord.TextChannel
@@ -271,6 +282,7 @@ class Guild(commands.Cog):
     @commands.hybrid_command(
         name="warn", description="Issue a warning to a server member"
     )
+    @commands.guild_only()
     @app_commands.describe(
         member="The member to warn", reason="The reason for the warning"
     )
@@ -307,6 +319,7 @@ class Guild(commands.Cog):
     @commands.hybrid_command(
         name="kick", description="Kick a member from the server"
     )
+    @commands.guild_only()
     @app_commands.describe(
         member="The member to kick", reason="The reason for the kick"
     )
@@ -354,6 +367,7 @@ class Guild(commands.Cog):
     @commands.hybrid_command(
         name="ban", description="Ban a user from the server"
     )
+    @commands.guild_only()
     @app_commands.describe(
         user="The user to ban", reason="The reason for the ban"
     )

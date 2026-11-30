@@ -1,4 +1,5 @@
 import discord
+from discord import app_commands
 from discord.ext import commands
 from discord.ext import tasks
 
@@ -28,7 +29,6 @@ from config import (
     load_bot_data,
     save_bot_data,
 )
-from cogs.guild import Guild
 
 log = logging.getLogger("CSGDiscordBot")
 
@@ -54,6 +54,11 @@ class CSGDiscordBot(commands.Bot):
 
         self.active_warnings = OrderedDict()
         self.MAX_WARNINGS = 200
+
+        # guild_id -> whether prefixless triggers are enabled. Filled and kept up to date by the Guild cog.
+        # It lives on the bot object because bot.py and the cog don't share class objects: discord.py
+        # loads each cog file as a separate copy of the module.
+        self.prefixless_settings: dict[int, bool] = {}
 
         self.normal_statuses = cycle(NORMAL_STATUSES)
 
@@ -169,7 +174,7 @@ class CSGDiscordBot(commands.Bot):
         return timed_lines
 
     async def fetch_lrclib_statuses(
-        self, query: str, artist: Optional[str] = None
+        self, query: str, artist: Optional[str] = None, use_fallback: bool = True
     ) -> tuple[list[tuple[float, str]], dict]:
         headers = {
             "User-Agent": f"CortDB-DiscordBot/{VERSION} (https://github.com/probablycort/cortdb)"
@@ -245,14 +250,18 @@ class CSGDiscordBot(commands.Bot):
         except Exception as e:
             log.warning(f"⚠️ Failed to fetch LRCLIB data: {e}")
 
+        if not use_fallback:
+            return [], {}
+
         fallback = [(float(LYRIC_DELAY), l) for l in DEFAULT_LYRICS]
         return fallback, self.active_song_info
 
     async def update_status_song(
         self, query: str, artist: Optional[str] = None
     ) -> Optional[dict]:
-        fetched, meta = await self.fetch_lrclib_statuses(query, artist)
-        if meta == self.active_song_info and not fetched:
+        # No fallback here: if LRCLIB has nothing, keep the current lyrics and report failure.
+        fetched, meta = await self.fetch_lrclib_statuses(query, artist, use_fallback=False)
+        if not fetched:
             return None
 
         self.active_song_info = meta
@@ -286,27 +295,76 @@ class CSGDiscordBot(commands.Bot):
             pass
         await asyncio.sleep(delay)
 
+    @staticmethod
+    def _unwrap_error(exc: BaseException) -> BaseException:
+        """Digs the real exception out of CommandInvokeError / HybridCommandError wrappers."""
+        while True:
+            inner = getattr(exc, "original", None)
+            if isinstance(inner, BaseException) and inner is not exc:
+                exc = inner
+            else:
+                return exc
+
+    @staticmethod
+    def _friendly_error(error: BaseException) -> Optional[str]:
+        """A readable message for errors that are the user's doing (permissions, bad input, ...).
+        Returns None for unexpected errors, which get logged with a full traceback."""
+        if isinstance(error, (commands.MissingPermissions, app_commands.MissingPermissions)):
+            perms = ", ".join(f"`{p.replace('_', ' ').title()}`" for p in error.missing_permissions)
+            return f"❌ You need these permissions to do that: {perms}."
+        if isinstance(error, (commands.BotMissingPermissions, app_commands.BotMissingPermissions)):
+            perms = ", ".join(f"`{p.replace('_', ' ').title()}`" for p in error.missing_permissions)
+            return f"❌ I'm missing these permissions: {perms}."
+        if isinstance(error, commands.NotOwner):
+            return "❌ Only the bot owner can use this command."
+        if isinstance(error, commands.NoPrivateMessage):
+            return "❌ This command can only be used in a server."
+        if isinstance(error, (commands.CommandOnCooldown, app_commands.CommandOnCooldown)):
+            return f"⏳ Slow down! Try again in {error.retry_after:.1f}s."
+        if isinstance(error, commands.DisabledCommand):
+            return "❌ This command is disabled."
+        if isinstance(error, commands.MissingRequiredArgument):
+            return f"❌ Missing argument: `{error.param.name}`."
+        if isinstance(error, commands.UserInputError):
+            return f"❌ {error}"
+        if isinstance(error, (commands.CheckFailure, app_commands.CheckFailure)):
+            return "❌ You can't use this command here."
+        return None
+
     async def handle_error(
         self, ctx: discord.Interaction | commands.Context, exc: Exception
     ):
         if isinstance(exc, commands.CommandNotFound):
             return
 
-        log.exception("Something went wrong trying to process something:", exc_info=exc)
+        error = self._unwrap_error(exc)
+        friendly = self._friendly_error(error)
 
-        embed = discord.Embed(
-            title="Sorry, an error occurred!",
-            description=f"{exc.__class__.__name__}: {exc}",
-            color=0xFF0000,
-        )
-
-        if isinstance(ctx, discord.Interaction):
-            if ctx.response.is_done():
-                return await ctx.followup.send(embed=embed)
-            else:
-                return await ctx.response.send_message(embed=embed)
+        if friendly:
+            embed = discord.Embed(description=friendly, color=0xED4245)
         else:
-            return await ctx.reply(embed=embed, mention_author=False)
+            log.error(
+                "Something went wrong trying to process something:",
+                exc_info=(type(error), error, error.__traceback__),
+            )
+            embed = discord.Embed(
+                title="Sorry, an error occurred!",
+                description=f"{error.__class__.__name__}: {error}"[:1000],
+                color=0xFF0000,
+            )
+
+        # Expected errors are only shown to the person who caused them (slash commands only).
+        ephemeral = friendly is not None
+        try:
+            if isinstance(ctx, discord.Interaction):
+                if ctx.response.is_done():
+                    return await ctx.followup.send(embed=embed, ephemeral=ephemeral)
+                return await ctx.response.send_message(embed=embed, ephemeral=ephemeral)
+
+            kwargs = {"ephemeral": True} if (ephemeral and ctx.interaction) else {}
+            return await ctx.reply(embed=embed, mention_author=False, **kwargs)
+        except discord.HTTPException:
+            pass  # e.g. we can't send messages in that channel; nothing more to do
 
     async def setup_hook(self):
         saved_song = self._load_saved_song()
@@ -376,7 +434,9 @@ class CSGDiscordBot(commands.Bot):
                 os.remove("restart.txt")
 
     async def on_message(self, message: discord.Message):
-        if message.author == self.user:
+        # Ignore every bot (including ourselves) so other bots can't trigger the prefixless
+        # replies or tracker warnings.
+        if message.author.bot:
             return
 
         content = message.content.lower()
@@ -401,8 +461,8 @@ class CSGDiscordBot(commands.Bot):
                     self.active_warnings.popitem(last=False)
                 break
 
-        guild_id = message.guild.id if message.guild else None
-        prefixless_enabled = Guild.is_prefixless_enabled(guild_id)
+        # Servers without a saved setting default to enabled.
+        prefixless_enabled = self.prefixless_settings.get(message.guild.id, True) if message.guild else True
 
         battery_response = check_battery_trigger(
             content, prefixless_enabled=prefixless_enabled

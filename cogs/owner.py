@@ -5,6 +5,7 @@ from discord.ext import commands
 
 import logging
 import os
+import subprocess
 import sys
 
 from typing import TYPE_CHECKING, Optional
@@ -17,7 +18,19 @@ log = logging.getLogger("CSGDiscordBot")
 
 
 def restart_bot():
+    if sys.platform == "win32":
+        # os.execv doesn't really replace the process on Windows (and mishandles paths with spaces),
+        # so start a fresh interpreter and exit this one.
+        subprocess.Popen([sys.executable] + sys.argv)
+        logging.shutdown()
+        os._exit(0)
     os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+def normalize_extension(name: str) -> str:
+    """Lets you type `fun` instead of `cogs.fun`."""
+    name = name.strip()
+    return name if name.startswith("cogs.") else f"cogs.{name}"
 
 
 class Core(commands.Cog):
@@ -27,6 +40,7 @@ class Core(commands.Cog):
     @commands.is_owner()
     @commands.command(hidden=True)
     async def load(self, ctx: commands.Context, *, mod: str):
+        mod = normalize_extension(mod)
         try:
             await ctx.channel.typing()
             await self.bot.load_extension(mod)
@@ -39,6 +53,7 @@ class Core(commands.Cog):
     @commands.is_owner()
     @commands.command(hidden=True)
     async def unload(self, ctx: commands.Context, *, mod: str):
+        mod = normalize_extension(mod)
         if mod == "cogs.owner":
             return await ctx.reply("Are you stupid?")
         try:
@@ -53,6 +68,7 @@ class Core(commands.Cog):
     @commands.is_owner()
     @commands.command(hidden=True)
     async def reload(self, ctx: commands.Context, *, mod: str):
+        mod = normalize_extension(mod)
         try:
             await ctx.channel.typing()
             await self.bot.reload_extension(mod)
@@ -133,6 +149,7 @@ class Core(commands.Cog):
         await self.bot.change_presence(activity=discord.CustomActivity(name="Restarting..."))
         with open("restart.txt", "w") as f:
             f.write(f"{ctx.channel.id}\n{msg.id}")
+        await self.bot.close()
         restart_bot()
 
 

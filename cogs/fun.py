@@ -7,6 +7,8 @@ from discord.ext import commands
 import cowsay
 import asyncio
 import random
+import re
+import shlex
 from typing import TYPE_CHECKING
 
 from config import SONG_INFO, LYRICS, LYRIC_DELAY
@@ -79,6 +81,8 @@ class Fun(commands.Cog):
     @commands.hybrid_command(aliases=["dice"], description="Roll a dice")
     @app_commands.describe(max_val="The maximum number to roll (default: 6)")
     async def roll(self, ctx: commands.Context, max_val: int = 6):
+        if max_val < 1:
+            return await ctx.send("❌ The maximum must be at least 1.")
         number = random.randint(1, max_val)
         await ctx.send(f"You have rolled a **{number}**.")
 
@@ -167,10 +171,30 @@ class Fun(commands.Cog):
                 f"## Game over!\nYou ran out of tries. The number was **{number}**."
             )
 
+    @staticmethod
+    def _parse_options(text: str) -> list[str]:
+        """Splits '.choose' input into options. Supports "quoted options", commas, the word 'or', or plain spaces."""
+        text = text.strip()
+        if '"' in text:
+            try:
+                parts = shlex.split(text)
+            except ValueError:  # unbalanced quotes
+                parts = text.split()
+        elif re.search(r",|\s+or\s+", text, flags=re.I):
+            parts = re.split(r"\s*,\s*|\s+or\s+", text, flags=re.I)
+        else:
+            parts = text.split()
+        return [p.strip(" ,") for p in parts if p.strip(" ,")]
+
     @commands.command(aliases=["choice"])
-    async def choose(self, ctx, *, args):
-        arguements = args.split(" ")
-        choice = random.choice(arguements)
+    async def choose(self, ctx, *, args: str):
+        """Pick one option at random. Separate options with spaces, commas, or 'or'; use "quotes" for options with spaces."""
+        options = self._parse_options(args)
+        if len(options) < 2:
+            return await ctx.send(
+                '❌ Give me at least two options, e.g. `.choose pizza burger` or `.choose "ice cream", pizza or tacos`.'
+            )
+        choice = random.choice(options)
         thinking = await ctx.send(":clock1: Thinking, please wait...")
         await asyncio.sleep(0.2)
         for i in range(4):
@@ -188,7 +212,11 @@ class Fun(commands.Cog):
     @app_commands.describe(message="The message for the cow to say")
     async def cowsay_cmd(self, ctx: commands.Context, *, message: str):
         """Make an ASCII cow speak your message."""
-        cow_output = cowsay.get_output_string("cow", message)
+        # Backticks would break out of the code block, and long messages would exceed the embed limit.
+        safe_message = message.replace("`", "'")[:500]
+        cow_output = cowsay.get_output_string("cow", safe_message)
+        if len(cow_output) > 3900:
+            cow_output = cow_output[:3900]
 
         embed = discord.Embed(
             title="Cowsay",

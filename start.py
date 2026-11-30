@@ -17,7 +17,9 @@ from config import STATUSES
 async def main():
     load_dotenv()
 
-    logger = logging.getLogger("discord")
+    # The ROOT logger gets the file handler, so discord.log also captures wavelink,
+    # the bot's own messages and asyncio errors, not just discord.py's.
+    logger = logging.getLogger()
     logger.setLevel(logging.INFO)
 
     handler = logging.handlers.RotatingFileHandler(

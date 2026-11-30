@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+import re
 import sys
 import psutil
 import discord
@@ -12,28 +14,107 @@ from typing import TYPE_CHECKING
 
 from config import VERSION, PREFIX
 
+# Hidden echo posts a message while deleting your command, so it is effectively anonymous.
+# True = only members with Manage Messages can use it (slash AND prefix versions).
+# False = the prefix version (.hecho / .echo hidden) is open to everyone.
+HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES = False
+
+# How many commands one page of a help category shows.
+HELP_PAGE_SIZE = 10
+
 if TYPE_CHECKING:
     from bot import CSGDiscordBot
 
 
-def get_cog_command_count(cog) -> int:
-    """Recursively counts all non-hidden commands and subcommands in a cog."""
-    count = 0
-    for cmd in cog.get_commands():
+def visible_commands(command_list) -> list:
+    """Flattens commands into what help should list: non-hidden commands, with group subcommands expanded.
+    A hybrid group with its own usable command (like /echo) is listed too."""
+    result = []
+    for cmd in command_list:
         if cmd.hidden:
             continue
         if isinstance(cmd, commands.Group):
+            if getattr(cmd, "fallback", None):
+                result.append(cmd)
             for sub in cmd.commands:
-                if not sub.hidden:
-                    if isinstance(sub, commands.Group):
-                        for subsub in sub.commands:
-                            if not subsub.hidden:
-                                count += 1
-                    else:
-                        count += 1
+                if sub.hidden:
+                    continue
+                if isinstance(sub, commands.Group):
+                    if getattr(sub, "fallback", None):
+                        result.append(sub)
+                    result.extend(subsub for subsub in sub.commands if not subsub.hidden)
+                else:
+                    result.append(sub)
         else:
-            count += 1
-    return count
+            result.append(cmd)
+    return result
+
+
+def get_cog_command_count(cog) -> int:
+    """Counts the commands help lists for a cog (hidden ones excluded, subcommands expanded)."""
+    return len(visible_commands(cog.get_commands()))
+
+
+def add_command_fields(embed: discord.Embed, cmds: list, prefix: str):
+    """Adds one field per command. Discord allows at most 25 fields per embed, so longer lists are cut with a note."""
+    limit = 25
+    shown = cmds if len(cmds) <= limit else cmds[: limit - 1]
+    for cmd in shown:
+        desc = cmd.short_doc or cmd.description or "No description provided."
+        embed.add_field(
+            name=f"{prefix}{cmd.qualified_name} {cmd.signature}".strip()[:256],
+            value=desc[:1024],
+            inline=False,
+        )
+    if len(cmds) > len(shown):
+        embed.add_field(
+            name="…",
+            value=f"and {len(cmds) - len(shown)} more. Use `{prefix}help <command>` for details.",
+            inline=False,
+        )
+
+
+def build_category_embed(bot, category: str, page: int, prefix: str):
+    """Builds one page of a category's command list. `category` is a cog name or 'General'.
+    Returns (embed, page, total_pages), or (None, 0, 1) if the category doesn't exist."""
+    if category == "General":
+        cmds = visible_commands(c for c in bot.commands if c.cog is None)
+        title = "General Commands"
+        description = f"Current Prefix: `{prefix}`"
+        label = "General"
+    else:
+        cog = bot.get_cog(category)
+        if not cog:
+            return None, 0, 1
+        cmds = visible_commands(cog.get_commands())
+        title = f"{cog.qualified_name} Commands"
+        description = f"Current Prefix: `{prefix}`\n{cog.description or 'No category description provided.'}"
+        label = cog.qualified_name
+
+    pages = max(1, math.ceil(len(cmds) / HELP_PAGE_SIZE))
+    page = max(0, min(page, pages - 1))
+    embed = discord.Embed(title=title, description=description, color=0x5865F2)
+    add_command_fields(embed, cmds[page * HELP_PAGE_SIZE:(page + 1) * HELP_PAGE_SIZE], prefix)
+
+    footer = f"v{VERSION} | Total commands for {label} category: {len(cmds)}"
+    if pages > 1:
+        footer += f" | Page {page + 1}/{pages}"
+    embed.set_footer(text=footer)
+    return embed, page, pages
+
+
+def parse_help_state(message) -> tuple:
+    """Reads (category, page) back from a help message's embed, so paging needs no stored state
+    (which is what lets old help messages keep working after a restart). category None = main overview."""
+    if not message or not message.embeds:
+        return None, 0
+    embed = message.embeds[0]
+    title = embed.title or ""
+    category = title[: -len(" Commands")] if title.endswith(" Commands") else None
+    footer = embed.footer.text if embed.footer and embed.footer.text else ""
+    match = re.search(r"Page (\d+)/(\d+)", footer)
+    page = int(match.group(1)) - 1 if match else 0
+    return category, page
 
 
 class HelpSelect(discord.ui.Select):
@@ -70,7 +151,7 @@ class HelpSelect(discord.ui.Select):
                 )
 
         # Check for uncategorized/general commands
-        uncategorized = [c for c in self.bot.commands if c.cog is None and not c.hidden]
+        uncategorized = visible_commands(c for c in self.bot.commands if c.cog is None)
         if uncategorized:
             options.append(
                 discord.SelectOption(
@@ -81,6 +162,8 @@ class HelpSelect(discord.ui.Select):
             )
 
         super().__init__(
+            # A fixed custom_id lets the menu keep working on old help messages after a restart.
+            custom_id="help_category_select",
             placeholder="Select a command category...",
             min_values=1,
             max_values=1,
@@ -90,69 +173,62 @@ class HelpSelect(discord.ui.Select):
     async def callback(self, interaction: discord.Interaction):
         await interaction.response.defer()
         selected = self.values[0]
-
-        if selected == "main":
-            embed = self.view.build_main_embed()
-            return await interaction.followup.edit_message(interaction.message.id, embed=embed, view=self.view)
-
-        # Handle category selection
-        if selected == "General":
-            cmds = [c for c in self.bot.commands if c.cog is None and not c.hidden]
-            embed = discord.Embed(
-                title="General Commands",
-                description=f"Current Prefix: `{self.prefix}`",
-                color=0x5865F2,
-            )
-            for cmd in cmds:
-                desc = cmd.short_doc or cmd.description or "No description provided."
-                embed.add_field(
-                    name=f"{self.prefix}{cmd.qualified_name} {cmd.signature}".strip(),
-                    value=desc,
-                    inline=False,
-                )
-            embed.set_footer(text=f"v{VERSION} | Total commands for General category: {len(cmds)}")
-            return await interaction.followup.edit_message(interaction.message.id, embed=embed, view=self.view)
-
-        cog = self.bot.get_cog(selected)
-        if cog:
-            count = get_cog_command_count(cog)
-            embed = discord.Embed(
-                title=f"{cog.qualified_name} Commands",
-                description=f"Current Prefix: `{self.prefix}`\n{cog.description or 'No category description provided.'}",
-                color=0x5865F2,
-            )
-            for cmd in cog.get_commands():
-                if cmd.hidden:
-                    continue
-                if isinstance(cmd, commands.Group):
-                    for sub in cmd.commands:
-                        if not sub.hidden:
-                            desc = sub.short_doc or sub.description or "No description provided."
-                            embed.add_field(
-                                name=f"{self.prefix}{cmd.qualified_name} {sub.name} {sub.signature}".strip(),
-                                value=desc,
-                                inline=False,
-                            )
-                else:
-                    desc = cmd.short_doc or cmd.description or "No description provided."
-                    embed.add_field(
-                        name=f"{self.prefix}{cmd.qualified_name} {cmd.signature}".strip(),
-                        value=desc,
-                        inline=False,
-                    )
-            embed.set_footer(text=f"v{VERSION} | Total commands for {cog.qualified_name} category: {count}")
-            await interaction.followup.edit_message(interaction.message.id, embed=embed, view=self.view)
+        await self.view.show(interaction, None if selected == "main" else selected, 0)
 
 
 class HelpView(discord.ui.View):
-    def __init__(self, bot: CSGDiscordBot, prefix: str, os_label: str, author: discord.User | discord.Member):
+    def __init__(
+        self,
+        bot: CSGDiscordBot,
+        prefix: str,
+        os_label: str,
+        author: Optional[discord.abc.User],
+        page: int = 0,
+        pages: int = 1,
+        keep_nav: bool = False,
+    ):
         super().__init__(timeout=None)  # No timeout as requested
         self.bot = bot
         self.prefix = prefix
         self.os_label = os_label
-        self.author = author
+        self.author = author  # None for the restart-proof copy registered in Default.cog_load
         self.message: discord.Message | None = None
         self.add_item(HelpSelect(bot, prefix, os_label))
+
+        # Previous/Next only exist when the category has more than one page.
+        # (keep_nav is for the restart-proof copy, which must know about every button.)
+        self.prev_btn.disabled = page <= 0
+        self.next_btn.disabled = page >= pages - 1
+        if pages <= 1 and not keep_nav:
+            self.remove_item(self.prev_btn)
+            self.remove_item(self.next_btn)
+
+    @discord.ui.button(label="◀ Previous", style=discord.ButtonStyle.secondary, row=1, custom_id="help_prev")
+    async def prev_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._turn_page(interaction, -1)
+
+    @discord.ui.button(label="Next ▶", style=discord.ButtonStyle.secondary, row=1, custom_id="help_next")
+    async def next_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._turn_page(interaction, 1)
+
+    async def _turn_page(self, interaction: discord.Interaction, delta: int):
+        await interaction.response.defer()
+        category, page = parse_help_state(interaction.message)
+        if category is None:
+            return
+        await self.show(interaction, category, page + delta)
+
+    async def show(self, interaction: discord.Interaction, category: Optional[str], page: int = 0):
+        """Edits the help message to show the main overview (category None) or one page of a category."""
+        if category is None:
+            embed, page, pages = self.build_main_embed(), 0, 1
+        else:
+            embed, page, pages = build_category_embed(self.bot, category, page, self.prefix)
+            if embed is None:
+                return
+        # A fresh view each time, so the Previous/Next buttons match the page being shown.
+        view = HelpView(self.bot, self.prefix, self.os_label, self.author, page=page, pages=pages)
+        await interaction.followup.edit_message(interaction.message.id, embed=embed, view=view)
 
     def build_main_embed(self) -> discord.Embed:
         """Constructs the unified main overview embed with clean category lists."""
@@ -166,6 +242,7 @@ class HelpView(discord.ui.View):
         )
 
         categories_summary = []
+        total = 0
         for cog_name in sorted(self.bot.cogs.keys()):
             cog = self.bot.get_cog(cog_name)
             if not cog:
@@ -173,10 +250,12 @@ class HelpView(discord.ui.View):
             count = get_cog_command_count(cog)
             if count > 0:
                 categories_summary.append(f"• **{cog_name}**: `{count} commands`")
+                total += count
 
-        uncategorized = [c for c in self.bot.commands if c.cog is None and not c.hidden]
+        uncategorized = visible_commands(c for c in self.bot.commands if c.cog is None)
         if uncategorized:
             categories_summary.append(f"• **General**: `{len(uncategorized)} commands`")
+            total += len(uncategorized)
 
         if categories_summary:
             embed.add_field(
@@ -186,15 +265,34 @@ class HelpView(discord.ui.View):
             )
 
         embed.set_footer(
-            text=f"Select a category from the dropdown menu below to view specific commands.\nv{VERSION} | Total Commands: {len(self.bot.commands)}"
+            text=f"Select a category from the dropdown menu below to view specific commands.\nv{VERSION} | Total Commands: {total}"
         )
         return embed
 
+    async def _requester_id(self, interaction: discord.Interaction) -> Optional[int]:
+        """Works out who asked for this help message, for messages that predate a restart."""
+        message = interaction.message
+        if message is None:
+            return None
+        try:
+            meta = getattr(message, "interaction_metadata", None)  # slash command
+            if meta is not None and getattr(meta, "user", None) is not None:
+                return meta.user.id
+            ref = message.reference  # prefix command: the reply points at the command message
+            if ref and ref.message_id:
+                original = ref.resolved if isinstance(ref.resolved, discord.Message) else await interaction.channel.fetch_message(ref.message_id)
+                return original.author.id
+        except Exception:
+            pass
+        return None
+
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id != self.author.id:
-            await interaction.response.send_message("❌ Only the person who requested help can use this menu.", ephemeral=True)
-            return False
-        return True
+        requester_id = self.author.id if self.author else await self._requester_id(interaction)
+        # If we can't tell who asked (e.g. the command message was deleted), allow it.
+        if requester_id is None or interaction.user.id == requester_id:
+            return True
+        await interaction.response.send_message("❌ Only the person who requested help can use this menu.", ephemeral=True)
+        return False
 
 
 class Default(commands.Cog):
@@ -202,6 +300,10 @@ class Default(commands.Cog):
 
     def __init__(self, bot: CSGDiscordBot):
         self.bot = bot
+
+    async def cog_load(self):
+        # Registers the help menu so dropdowns on help messages sent before a restart keep working.
+        self.bot.add_view(HelpView(self.bot, PREFIX, self.get_os_label(), None, keep_nav=True))
 
     def get_os_label(self) -> str:
         """Returns a clean string representation of the current host operating system."""
@@ -228,37 +330,11 @@ class Default(commands.Cog):
             query = query.strip()
             cog = self.bot.get_cog(query) or self.bot.get_cog(query.title())
             if cog:
-                count = get_cog_command_count(cog)
-                embed = discord.Embed(
-                    title=f"{cog.qualified_name} Commands",
-                    description=f"Current Prefix: `{prefix}`\n{cog.description or 'No category description provided.'}",
-                    color=0x5865F2,
-                )
-                
-                for cmd in cog.get_commands():
-                    if cmd.hidden:
-                        continue
-                    if isinstance(cmd, commands.Group):
-                        for sub in cmd.commands:
-                            if not sub.hidden:
-                                desc = sub.short_doc or sub.description or "No description provided."
-                                embed.add_field(
-                                    name=f"{prefix}{cmd.qualified_name} {sub.name} {sub.signature}".strip(),
-                                    value=desc,
-                                    inline=False,
-                                )
-                    else:
-                        desc = cmd.short_doc or cmd.description or "No description provided."
-                        embed.add_field(
-                            name=f"{prefix}{cmd.qualified_name} {cmd.signature}".strip(),
-                            value=desc,
-                            inline=False,
-                        )
-
-                embed.set_footer(
-                    text=f"v{VERSION} | Total commands for {cog.qualified_name} category: {count}"
-                )
-                return await ctx.reply(embed=embed, mention_author=False)
+                embed, page, pages = build_category_embed(self.bot, cog.qualified_name, 0, prefix)
+                view = HelpView(self.bot, prefix, os_label, ctx.author, page=page, pages=pages)
+                msg = await ctx.reply(embed=embed, view=view, mention_author=False)
+                view.message = msg
+                return
 
             cmd = self.bot.get_command(query)
             if cmd:
@@ -350,18 +426,21 @@ class Default(commands.Cog):
             if message:
                 await ctx.send(message)
             else:
-                await ctx.send_help(ctx.command)
+                await ctx.send("ℹ️ Usage: `/echo <message>`, `/echo embed <message>`, or `/echo hidden <message>`.")
 
     @echo_group.command(name="hidden", description="Echoes back your message and deletes your command invocation message")
+    @commands.guild_only()
     @app_commands.describe(message="The message you want me to say secretly")
     async def echo_hidden(self, ctx: commands.Context, *, message: str):
         """Sends your message and removes the command trigger."""
         
-        # Restrict ONLY the slash command invocation to moderators
-        if ctx.interaction and not ctx.author.guild_permissions.manage_messages:
-            return await ctx.interaction.response.send_message(
-                "❌ You must have `Manage Messages` permission to use the slash version of this command.", 
-                ephemeral=True
+        # Moderators only (slash and prefix), unless HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES is turned off.
+        if HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES and not ctx.author.guild_permissions.manage_messages:
+            kwargs = {"ephemeral": True} if ctx.interaction else {}
+            return await ctx.reply(
+                "❌ You need the `Manage Messages` permission to use hidden echo.",
+                mention_author=False,
+                **kwargs,
             )
 
         if ctx.interaction:
@@ -402,6 +481,7 @@ class Default(commands.Cog):
         await ctx.send(embed=embed)
 
     @commands.command(name="hecho", aliases=["hiddenecho"], hidden=True)
+    @commands.guild_only()
     async def hecho_alias(self, ctx: commands.Context, *, message: str):
         await self.echo_hidden(ctx, message=message)
 

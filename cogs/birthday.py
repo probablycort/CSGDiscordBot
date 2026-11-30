@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import re
 import sqlite3
 import datetime
@@ -19,6 +20,10 @@ MONTHS = [
 ]
 MONTHS_SHORT = [m[:3] for m in MONTHS]
 DEFAULT_MESSAGE = "Hope you have an awesome day! 🎈✨"
+
+# In years without a Feb 29, people born on Feb 29 are announced on this (month, day).
+# Use (3, 1) to announce them on March 1st instead.
+LEAPLING_FALLBACK = (2, 28)
 
 
 class Birthday(commands.Cog):
@@ -138,6 +143,14 @@ class Birthday(commands.Cog):
             except discord.HTTPException:
                 return None
         return channel
+
+    @staticmethod
+    def _dates_to_announce(today: datetime.date) -> list[tuple[int, int]]:
+        """(month, day) pairs whose birthdays are announced today. Includes Feb 29 on its fallback day in non-leap years."""
+        dates = [(today.month, today.day)]
+        if (today.month, today.day) == LEAPLING_FALLBACK and not calendar.isleap(today.year):
+            dates.append((2, 29))
+        return dates
 
     async def _get_birthday_members(
         self, guild: discord.Guild, month: int, day: int
@@ -263,7 +276,9 @@ class Birthday(commands.Cog):
         if channel is None:
             return  # no announcement channel configured/reachable; try again on the next tick
 
-        members = await self._get_birthday_members(guild, now_local.month, now_local.day)
+        members = []
+        for month, day in self._dates_to_announce(now_local.date()):
+            members.extend(await self._get_birthday_members(guild, month, day))
         if members:
             date_str = f"{MONTHS[now_local.month - 1]} {now_local.day}"
             await self._send_announcements(channel, members, date_str, settings)

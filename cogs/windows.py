@@ -70,6 +70,15 @@ class Windows(commands.Cog):
             gpu_info = gpu.Caption
             break
 
+        # platform.processor() only returns something like "Intel64 Family 6 Model 140 ...",
+        # so ask WMI for the real CPU name.
+        try:
+            for cpu in c.Win32_Processor():
+                cpu_info = (cpu.Name or cpu_info).strip()
+                break
+        except Exception:
+            pass
+
         memory_info = psutil.virtual_memory()
         uptime = round(time.time() - psutil.boot_time())
         kernel_info = platform.release()
