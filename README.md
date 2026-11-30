@@ -25,6 +25,12 @@ CSGDISCORDBOT_TOKEN="TOKEN_HERE"
 # For debugging purposes, for slash commands for now
 DEBUG_MODE=0
 TEST_GUILD=123412432134312341234
+
+# Optional, to make the music functions work (can be found at https://freelavalink.serenetia.com/)
+LAVALINK_HOST=HOST_LINK_HERE
+LAVALINK_PORT=PORT_HERE
+LAVALINK_PASSWORD=PASSWORD_HERE
+LAVALINK_SECURE=TRUE_FALSE
 ```
 
 Run bot:
