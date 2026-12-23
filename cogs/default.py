@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import re
 import sys
@@ -14,13 +15,12 @@ from typing import TYPE_CHECKING
 
 from config import VERSION, PREFIX
 
-# Hidden echo posts a message while deleting your command, so it is effectively anonymous.
-# True = only members with Manage Messages can use it (slash AND prefix versions).
-# False = the prefix version (.hecho / .echo hidden) is open to everyone.
-HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES = False
+log = logging.getLogger("CSGDiscordBot")
 
-# How many commands one page of a help category shows.
+# This setting only controls the prefix version (.hecho / .echo hidden)
+HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES = False
 HELP_PAGE_SIZE = 10
+MESSAGE_LINK_RE = re.compile(r"https?://(?:(?:ptb|canary)\.)?discord(?:app)?\.com/channels/(\d+|@me)/(\d+)/(\d+)")
 
 if TYPE_CHECKING:
     from bot import CSGDiscordBot
@@ -418,6 +418,45 @@ class Default(commands.Cog):
     # ---------------------------------------------------------
     # ECHO COMMAND GROUP (/echo ...)
     # ---------------------------------------------------------
+    async def _resolve_reply_target(self, ctx: commands.Context, text: str):
+        """Turns a message link (or a message ID in this channel) into a message the invoker may reply to.
+        Returns (message, None) on success or (None, error text)."""
+        text = text.strip()
+        match = MESSAGE_LINK_RE.search(text)
+        if match:
+            guild_part, channel_id, message_id = match.groups()
+            if guild_part != str(ctx.guild.id):
+                return None, "❌ That message is in a different server."
+            channel_id, message_id = int(channel_id), int(message_id)
+        elif text.isdigit():
+            channel_id, message_id = ctx.channel.id, int(text)
+        else:
+            return None, "❌ I couldn't read that. Right-click the message, choose Copy Message Link, and paste it here."
+
+        channel = ctx.guild.get_channel_or_thread(channel_id)
+        if channel is None:
+            try:
+                channel = await ctx.guild.fetch_channel(channel_id)
+            except discord.HTTPException:
+                return None, "❌ I can't find or see that channel."
+        if not isinstance(channel, discord.abc.Messageable):
+            return None, "❌ I can't reply to messages in that kind of channel."
+
+        # A reply is posted in THAT message's channel, so both you and I must be allowed to read and post there.
+        is_thread = isinstance(channel, discord.Thread)
+        for who, label in ((ctx.author, "You don't"), (ctx.guild.me, "I don't")):
+            perms = channel.permissions_for(who)
+            can_send = perms.send_messages_in_threads if is_thread else perms.send_messages
+            if not (perms.view_channel and perms.read_message_history and can_send):
+                return None, f"❌ {label} have permission to read and send messages in that channel."
+
+        try:
+            return await channel.fetch_message(message_id), None
+        except discord.NotFound:
+            return None, "❌ I couldn't find that message. Was it deleted?"
+        except discord.HTTPException:
+            return None, "❌ I couldn't load that message."
+
     @commands.hybrid_group(name="echo", description="Make me say something", fallback="say")
     @app_commands.describe(message="The message you want me to say")
     async def echo_group(self, ctx: commands.Context, *, message: Optional[str] = None):
@@ -430,12 +469,17 @@ class Default(commands.Cog):
 
     @echo_group.command(name="hidden", description="Echoes back your message and deletes your command invocation message")
     @commands.guild_only()
-    @app_commands.describe(message="The message you want me to say secretly")
-    async def echo_hidden(self, ctx: commands.Context, *, message: str):
-        """Sends your message and removes the command trigger."""
-        
-        # Moderators only (slash and prefix), unless HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES is turned off.
-        if HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES and not ctx.author.guild_permissions.manage_messages:
+    @app_commands.describe(
+        message="The message you want me to say secretly",
+        reply_to="Optional: a message link (Copy Message Link) to reply to that message",
+    )
+    async def echo_hidden(self, ctx: commands.Context, *, message: str, reply_to: Optional[str] = None):
+        """Sends your message and removes the command trigger. With a message link, the Bot replies to that message."""
+
+        # The slash version always needs Manage Messages. The prefix version needs it too,
+        # unless HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES is turned off.
+        needs_permission = bool(ctx.interaction) or HIDDEN_ECHO_REQUIRES_MANAGE_MESSAGES
+        if needs_permission and not ctx.author.guild_permissions.manage_messages:
             kwargs = {"ephemeral": True} if ctx.interaction else {}
             return await ctx.reply(
                 "❌ You need the `Manage Messages` permission to use hidden echo.",
@@ -443,35 +487,71 @@ class Default(commands.Cog):
                 **kwargs,
             )
 
+        # Slash commands must be answered within 3 seconds, and resolving a message link can take a moment.
+        if ctx.interaction:
+            await ctx.interaction.response.defer(ephemeral=True)
+
+        target = None
+        if reply_to:
+            target, problem = await self._resolve_reply_target(ctx, reply_to)
+            if problem:
+                kwargs = {"ephemeral": True} if ctx.interaction else {}
+                return await ctx.reply(problem, mention_author=False, **kwargs)
+
+        if not ctx.interaction:
+            # Standard prefix command (.hecho / .echo hidden): remove the command message
+            try:
+                await ctx.message.delete()
+            except (discord.Forbidden, discord.NotFound, discord.HTTPException):
+                pass
+
+        try:
+            if target:
+                await target.reply(message, mention_author=False)
+            else:
+                await ctx.channel.send(message)
+        except discord.HTTPException:
+            failure = "❌ I couldn't send that message. Check that I can send messages in that channel."
+            if ctx.interaction:
+                return await ctx.interaction.followup.send(failure, ephemeral=True)
+            return await ctx.send(failure)
+
         if ctx.interaction:
             # Acknowledge privately for the moderator
-            await ctx.interaction.response.send_message("✅ Message sent.", ephemeral=True)
-            await ctx.channel.send(message)
-        else:
-            # Handle standard prefix command (.hecho / .echo hidden)
-            if ctx.guild:
-                try:
-                    await ctx.message.delete()
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                    pass
-            await ctx.send(message)
+            await ctx.interaction.followup.send(
+                "✅ Replied to that message." if target else "✅ Message sent.", ephemeral=True
+            )
 
-        if ctx.guild:
-            from cogs.guild import load_settings
-            settings = load_settings()
-            log_channel_id = settings.get(str(ctx.guild.id))
-            if log_channel_id:
-                log_channel = self.bot.get_channel(log_channel_id)
-                if log_channel:
-                    embed = discord.Embed(
-                        title="Hidden Echo Used",
-                        description=f"**Content:**\n{message}",
-                        color=0x5865F2,
-                        timestamp=discord.utils.utcnow()
-                    )
-                    embed.add_field(name="User", value=f"{ctx.author} (`{ctx.author.id}`)", inline=True)
-                    embed.add_field(name="Channel", value=ctx.channel.mention, inline=True)
-                    await log_channel.send(embed=embed)
+        # Same style as the moderation commands: goes to the console and discord.log.
+        reply_note = f" (replying to message {target.id} in #{getattr(target.channel, 'name', target.channel.id)})" if target else ""
+        log.info(
+            "[ECHO HIDDEN] %s (%d) in #%s of %s%s: %r",
+            ctx.author,
+            ctx.author.id,
+            getattr(ctx.channel, "name", ctx.channel.id),
+            ctx.guild.name,
+            reply_note,
+            message,
+        )
+
+        from cogs.guild import load_settings
+        settings = load_settings()
+        log_channel_id = settings.get(str(ctx.guild.id))
+        if log_channel_id:
+            log_channel = self.bot.get_channel(log_channel_id)
+            if log_channel:
+                embed = discord.Embed(
+                    title="Hidden Echo Used",
+                    description=f"**Content:**\n{message}",
+                    color=0x5865F2,
+                    timestamp=discord.utils.utcnow()
+                )
+                embed.add_field(name="User", value=f"{ctx.author} (`{ctx.author.id}`)", inline=True)
+                embed.add_field(name="Channel", value=ctx.channel.mention, inline=True)
+                if target:
+                    embed.add_field(name="Replying to", value=target.jump_url, inline=False)
+                await log_channel.send(embed=embed)
+
 
     @echo_group.command(name="embed", description="Make me say something inside an embed")
     @app_commands.describe(message="The message you want me to say inside an embed")

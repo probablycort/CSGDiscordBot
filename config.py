@@ -8,24 +8,20 @@ load_dotenv()
 
 # ---------Bot prefix-----------
 PREFIX = "."
-VERSION = "4.3"
+VERSION = "4.3a"
 
 # ---------Statuses-----------
 
 NORMAL_STATUSES = (
     f"cortdb.carrd.co | v{VERSION} | .help",
-    "cassain tito is now in fortnite",
-    "@pirate shop token please find me",
+    "merry christmas and a happy new year!!",
+    "im so jolly rn"
     "cort stinky",
-    "hey its me its cority, ask me anything",
-    "whats the capital of france",
-    "oh oui oui oui, it is paris, merci!",
     "the battery ISN'T FULL.",
     "⚠️ Hi",
     "I'm talking to you!",
     "larp larp larp sahur",
     "my owner is a dumbass and gave their id to discord for my verified app badge",
-    "lalala pipipi",
     "Made with <3 by CortSiriGoogle Community",
     "...",  # Will trigger lyrics statuses. DO NOT REMOVE unless you do not want lyrics statuses.
 )
@@ -116,8 +112,8 @@ def get_match_response(
     if not prefixless_enabled:
         return None
 
-    if "ity" in content and "verity" not in content:
-        return "is that a new verity variant"
+    #if "ity" in content and "verity" not in content:
+    #    return "is that a new verity variant"
     if "code rot" in content:
         return "yep yep yep its code rot may god save us all"
     if "!barn" in content:

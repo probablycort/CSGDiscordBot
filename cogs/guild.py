@@ -18,6 +18,10 @@ if TYPE_CHECKING:
 
 log = logging.getLogger("CSGDiscordBot")
 
+# Whether prefixless triggers (like "ity" or "!barn") start enabled in servers that newly invite the bot.
+# Servers that already had the bot keep their current behaviour (enabled unless an admin turned it off).
+NEW_GUILD_PREFIXLESS_ENABLED = False
+
 
 # Helper functions to manage saved server settings centrally in bot_data.json
 def load_settings():
@@ -57,6 +61,11 @@ class Guild(commands.Cog):
                 )
             except sqlite3.OperationalError:
                 pass
+            conn.commit()
+
+            # Remembers which servers the bot has already seen, so servers it was invited to
+            # while it was offline are still recognised as new.
+            cursor.execute("CREATE TABLE IF NOT EXISTS known_guilds (guild_id INTEGER PRIMARY KEY)")
             conn.commit()
 
             cursor.execute("SELECT guild_id, prefixless_enabled FROM server_settings")
@@ -111,6 +120,50 @@ class Guild(commands.Cog):
         if row is not None and row[0] is not None:
             return bool(row[0])
         return True
+
+    def _register_guild(self, conn: sqlite3.Connection, guild_id: int) -> bool:
+        """Called for a server the bot hasn't seen before: sets the new-server default for prefixless triggers.
+        A setting that is already saved (e.g. the bot was kicked and re-invited) is left alone.
+        Returns True if the default was applied."""
+        cursor = conn.execute(
+            "INSERT OR IGNORE INTO server_settings (guild_id, prefixless_enabled) VALUES (?, ?)",
+            (guild_id, int(NEW_GUILD_PREFIXLESS_ENABLED)),
+        )
+        applied = cursor.rowcount == 1
+        if applied:
+            self.bot.prefixless_settings[guild_id] = NEW_GUILD_PREFIXLESS_ENABLED
+        conn.execute("INSERT OR IGNORE INTO known_guilds (guild_id) VALUES (?)", (guild_id,))
+        return applied
+
+    def _sync_known_guilds(self):
+        """On startup, applies the new-server default to servers the bot was invited to while it was offline."""
+        with sqlite3.connect(self.db_path) as conn:
+            known = {row[0] for row in conn.execute("SELECT guild_id FROM known_guilds")}
+            current = [guild.id for guild in self.bot.guilds]
+            if 0 not in known:
+                # First run with this feature (0 is a marker row): every server the bot is already in
+                # keeps its current behaviour.
+                conn.executemany(
+                    "INSERT OR IGNORE INTO known_guilds (guild_id) VALUES (?)",
+                    [(guild_id,) for guild_id in current] + [(0,)],
+                )
+            else:
+                for guild_id in current:
+                    if guild_id not in known and self._register_guild(conn, guild_id):
+                        log.info("[CONFIG] Found new server %d; prefixless triggers start disabled there.", guild_id)
+            conn.commit()
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        self._sync_known_guilds()
+
+    @commands.Cog.listener()
+    async def on_guild_join(self, guild: discord.Guild):
+        with sqlite3.connect(self.db_path) as conn:
+            applied = self._register_guild(conn, guild.id)
+            conn.commit()
+        if applied:
+            log.info("[CONFIG] Joined %s (%d); prefixless triggers start disabled there.", guild.name, guild.id)
 
     async def send_mod_log(
         self,
